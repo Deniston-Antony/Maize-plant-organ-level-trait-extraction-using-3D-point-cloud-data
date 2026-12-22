@@ -28,8 +28,11 @@ Part A -- Classification + IoU (labels are only used for scoring)
     axis, multi-scale PCA linearity, curvature and verticality; threshold,
     region growing from confident stem seeds, then cleanup.
  5. Leaf clusters: DBSCAN on leaf points (eps / min_samples adapted to point
-    spacing); large clusters spanning a wide angle around the stem are split
-    with KMeans on their angle.
+    spacing). A large cluster spanning a wide angle around the stem is split
+    with KMeans on its angle, but only if every part has its own base at the
+    stem. Then the pieces of one leaf are merged again: pieces that continue
+    each other end to end, and small pieces far from the stem into the
+    nearest leaf.
     Predicted labels are copied back to every original point (nearest
     neighbour) and compared with the ground truth: stem vs stem directly,
     leaves via Hungarian matching that maximises total IoU. The table is
@@ -326,7 +329,7 @@ class PipelineConfig:
     stem_z_step: float = 0.008  # Contracted stem is cut into 8 mm height slices; each slice's mean is one centerline point.
     stem_smooth_window: int = 5  # Moving-average window (points) for smoothing the centerline in X and Y.
 
-    # Step 5: splitting leaf points into individual leaves (DBSCAN + optional angular split).
+    # Step 5: splitting leaf points into individual leaves (DBSCAN, angular split, then merging the pieces of one leaf).
     leaf_cluster_eps: float = 0.028  # DBSCAN radius (2.8 cm) when adaptive DBSCAN is off. In adaptive mode eps is at least half of this.
     leaf_cluster_min_points: int = 25  # DBSCAN min_samples (non-adaptive) and the minimum size for a cluster to be kept.
     leaf_max_clusters: int = 50  # Keep at most the 50 largest clusters (the palette has 50 colours).
@@ -335,8 +338,21 @@ class PipelineConfig:
     dbscan_eps_voxel_factor: float = 4.0  # Adaptive eps candidate = 4 x voxel_size (16 mm). The largest candidate is used.
     split_nearby_leaves: bool = True  # Split clusters that contain several touching leaves, using their direction around the stem.
     leaf_split_min_cluster_size: int = 3000  # Only clusters with >= 3000 points are considered for splitting.
-    leaf_split_min_angle_deg: float = 40.0  # Only split if the cluster spans >= 40 deg around the stem.
-    leaf_split_max_k: int = 3  # Try splitting into at most 3 parts (KMeans with k = 2..3).
+    leaf_split_min_angle_deg: float = 30.0  # Only split if the cluster spans >= 30 deg around the stem; the centres of the parts must be >= 0.6 x 30 = 18 deg apart.
+    leaf_split_max_k: int = 3  # Try splitting into at most 3 parts (KMeans with k = 3, then k = 2).
+    leaf_split_min_radius_factor: float = 2.0  # Points closer than 2 x stem radius to the stem axis are left out of the angles (there a few cm sideways is a large angle).
+    leaf_split_min_base_sep: float = 0.04  # Keep a split only if every part has its own base at the stem and the bases are >= 4 cm apart (one leaf cut in two has one base).
+    leaf_stem_attach_factor: float = 2.0  # A piece 'touches the stem' if >= 10 of its points are within 2 x stem radius of the stem axis; those points are its base.
+
+    # Step 5, merge: join the pieces of one leaf (cut apart by gaps in the scan, or by the split above).
+    merge_leaf_pieces: bool = True  # Turn the merge on/off (--no_merge_leaf_pieces).
+    leaf_merge_max_gap: float = 0.05  # Largest gap (5 cm) a merge may bridge. Keep it below leaf_graph_max_edge, so the midrib can cross it.
+    leaf_merge_max_angle_deg: float = 90.0  # The directions of the two pieces where they face each other may differ by at most this. 90 = no limit (a direction has no sign, so the angle is 0..90): a curved leaf can turn ~90 deg across a gap, so the offset below decides.
+    leaf_merge_max_offset: float = 0.035  # The pieces must lie end to end: at most 3.5 cm sideways from their common direction, not side by side (two leaves: mostly >= 4 cm).
+    leaf_merge_end_length: float = 0.15  # The direction of a piece is measured on its points within 15 cm of the other piece.
+    leaf_merge_min_elongation: float = 2.0  # That direction is used only if those points are clearly long and narrow (variance along / across >= 2).
+    leaf_orphan_min_dist: float = 0.10  # A piece is 'far from the stem' if its nearest point is >= 10 cm from the stem axis; only such pieces join the nearest leaf without a direction match.
+    leaf_orphan_max_frac: float = 0.5  # A far piece joins the nearest leaf only if it has < 0.5 x the points of the largest piece; bigger ones stay separate.
 
     # Step 7: leaf midrib = geodesic path from the junction to the leaf tip.
     leaf_graph_k: int = 18  # k of the per-leaf k-NN graph used to find the midrib path.
@@ -400,6 +416,7 @@ class SegmentationResult:
     stem_score: np.ndarray | None = None  # weighted stem score (0..1)
     radial: np.ndarray | None = None  # horizontal distance of each point to the stem axis (m)
     verticality_deg: np.ndarray | None = None  # angle between the normal and the vertical axis (deg)
+    stem_radius: float = 0.0  # estimated stem radius (m); the leaf split and merge measure the distance to the stem in this unit
 
 
 # Output of step 4: ordered stem centerline, bottom to top.
@@ -414,6 +431,8 @@ class StemSkeletonResult:
 class LeafClusterResult:
     clusters: list[np.ndarray]  # one (Ni, 3) array per leaf, largest first
     labels: np.ndarray  # raw DBSCAN label per leaf point (-1 = noise)
+    n_dbscan: int = 0  # number of DBSCAN clusters, before the split and the merge
+    n_split: int = 0  # number of clusters after the split, before the merge
 
 
 # Output of step 7 (only leaves for which a midrib path was found).
@@ -947,7 +966,7 @@ def segment_stem_and_leaf(
         linearity=pca.linearity, curvature=pca.curvature,
         scattering=pca.scattering, stem_xy=stem_xy,
         stem_score=stem_score_out, radial=radial,
-        verticality_deg=verticality_deg,
+        verticality_deg=verticality_deg, stem_radius=stem_radius,
     )
 
 
@@ -1140,69 +1159,223 @@ def _angular_span_deg(angles: np.ndarray) -> float:
     return float(np.degrees(2.0 * np.pi - gaps.max()))
 
 
-# Biggest gap (deg) between neighbouring angles.
-# NOTE: despite its name this returns the LARGEST gap, not the smallest separation.
+# Smallest separation (deg) between any two of the given angles around the stem.
+# On a circle the closest two angles are neighbours in sorted order, so this is the smallest gap between neighbours.
 def _min_pairwise_angle_sep_deg(angles: np.ndarray) -> float:
     if len(angles) < 2:
         return 360.0
     sorted_a = np.sort(angles)
     gaps = np.diff(np.concatenate([sorted_a, sorted_a[:1] + 2.0 * np.pi]))
-    return float(np.degrees(gaps.max()))
+    return float(np.degrees(gaps.min()))
+
+
+# Base of a leaf piece: the mean of its points within `attach` (horizontal distance) of the stem axis.
+# None if fewer than 10 of its points come that close: the piece does not touch the stem and has no base of its own.
+# (The 10 keep a few stray points from counting as a base.)
+def _leaf_base(points: np.ndarray, stem_xy: np.ndarray, attach: float) -> np.ndarray | None:
+    near = np.linalg.norm(points[:, :2] - stem_xy, axis=1) <= attach
+    return points[near].mean(axis=0) if np.count_nonzero(near) >= 10 else None
 
 
 # Split a big cluster that may hold several touching leaves.
-# Each point's direction around the stem (angle in XY) is clustered with KMeans for k = 2..leaf_split_max_k;
-# the first k whose parts are all big enough and point in different directions is accepted.
+# The direction of each point around the stem (its angle in XY) is clustered with KMeans, k = leaf_split_max_k down to 2.
+# Points closer than leaf_split_min_radius_factor x stem radius to the axis are left out of the angles: there a few cm
+# sideways is a large angle, and a leaf standing up close to the axis would cover almost 360 deg. Afterwards they join
+# the part of their nearest outer point. The first k whose parts pass all three checks is kept:
+#   1. every part has at least leaf_cluster_min_points points,
+#   2. the mean directions of the parts are at least 0.6 x leaf_split_min_angle_deg apart around the stem,
+#   3. every part has its own base at the stem (_leaf_base) and the bases are at least leaf_split_min_base_sep apart.
+# One leaf cut in two has one base, two leaves stuck together have two. If no k passes, the cluster stays whole.
 def _split_cluster_by_stem_angle(
-    cluster: np.ndarray, stem_xy: np.ndarray, cfg: PipelineConfig,
+    cluster: np.ndarray, stem_xy: np.ndarray, stem_radius: float, cfg: PipelineConfig,
 ) -> list[np.ndarray]:
     min_pts = cfg.leaf_cluster_min_points
     if len(cluster) < max(cfg.leaf_split_min_cluster_size, min_pts * 2):
         return [cluster]
-    angles = np.arctan2(cluster[:, 1] - stem_xy[1], cluster[:, 0] - stem_xy[0])  # direction of each point around the stem axis
+    rel = cluster[:, :2] - stem_xy
+    outer = np.hypot(rel[:, 0], rel[:, 1]) >= cfg.leaf_split_min_radius_factor * stem_radius
+    outer_idx, inner_idx = np.flatnonzero(outer), np.flatnonzero(~outer)
+    if len(outer_idx) < min_pts * 2:
+        return [cluster]
+    angles = np.arctan2(rel[outer_idx, 1], rel[outer_idx, 0])  # direction of each outer point around the stem axis
     if _angular_span_deg(angles) < cfg.leaf_split_min_angle_deg:
         return [cluster]
     feat = np.column_stack([np.cos(angles), np.sin(angles)])  # angle as (cos, sin) so that 359 deg and 1 deg are close
-    best: list[np.ndarray] = [cluster]
-    max_k = min(cfg.leaf_split_max_k, len(cluster) // min_pts)
-    for k in range(2, max_k + 1):
-        km = KMeans(n_clusters=k, random_state=42, n_init=10)
-        sub_labels = km.fit_predict(feat)
-        parts = [cluster[sub_labels == i] for i in range(k)]
+    # Nearest outer point of every inner point (the same for every k, so it is looked up once).
+    if len(inner_idx):
+        nearest_outer = cKDTree(cluster[outer_idx]).query(cluster[inner_idx], k=1)[1]
+    else:
+        nearest_outer = np.empty(0, dtype=int)
+    attach = cfg.leaf_stem_attach_factor * stem_radius
+    max_k = min(cfg.leaf_split_max_k, len(outer_idx) // min_pts)
+    for k in range(max_k, 1, -1):  # most parts first, so that three stuck leaves can come out as three
+        km = KMeans(n_clusters=k, random_state=42, n_init=10).fit(feat)
+        labels = np.empty(len(cluster), dtype=int)
+        labels[outer_idx] = km.labels_
+        labels[inner_idx] = km.labels_[nearest_outer]
+        parts = [cluster[labels == i] for i in range(k)]
         if not all(len(p) >= min_pts for p in parts):
             continue
-        cent_angles = np.array([
-            np.arctan2(p[:, 1].mean() - stem_xy[1], p[:, 0].mean() - stem_xy[0])
-            for p in parts
-        ])
-        if _min_pairwise_angle_sep_deg(cent_angles) >= cfg.leaf_split_min_angle_deg * 0.6:
-            best = parts
-            break
-    return best
+        part_angles = np.arctan2(km.cluster_centers_[:, 1], km.cluster_centers_[:, 0])  # mean direction of each part
+        if _min_pairwise_angle_sep_deg(part_angles) < cfg.leaf_split_min_angle_deg * 0.6:
+            continue
+        bases = [_leaf_base(p, stem_xy, attach) for p in parts]
+        if any(b is None for b in bases):
+            continue  # a part without a base of its own is a piece of a leaf, not a leaf
+        base_sep = min(float(np.linalg.norm(a - b)) for i, a in enumerate(bases) for b in bases[i + 1:])
+        if base_sep < cfg.leaf_split_min_base_sep:
+            continue
+        return parts
+    return [cluster]
 
 
-# Apply the angular split to every cluster (a second time for big parts),
-# drop tiny pieces and keep the leaf_max_clusters largest.
+# Apply the angular split to every cluster, then drop pieces that are too small.
+# The parts of a cluster that was split are split once more: KMeans on the whole block may cut off one leaf and leave
+# two others stuck together in the other part.
 def _split_nearby_leaf_clusters(
-    clusters: list[np.ndarray], stem_xy: np.ndarray, cfg: PipelineConfig,
+    clusters: list[np.ndarray], stem_xy: np.ndarray, stem_radius: float, cfg: PipelineConfig,
 ) -> list[np.ndarray]:
     if not cfg.split_nearby_leaves:
         return clusters
     split: list[np.ndarray] = []
     for block in clusters:
-        parts = _split_cluster_by_stem_angle(block, stem_xy, cfg)
-        for part in parts:
-            if len(part) >= cfg.leaf_split_min_cluster_size:
-                sub = _split_cluster_by_stem_angle(part, stem_xy, cfg)
-                split.extend(sub if len(sub) > 1 else [part])
-            else:
-                split.append(part)
-    split = [c for c in split if len(c) >= cfg.leaf_cluster_min_points]
-    split.sort(key=len, reverse=True)
-    return split[: cfg.leaf_max_clusters]
+        parts = _split_cluster_by_stem_angle(block, stem_xy, stem_radius, cfg)
+        if len(parts) > 1:
+            parts = [p for part in parts for p in _split_cluster_by_stem_angle(part, stem_xy, stem_radius, cfg)]
+        split.extend(parts)
+    return [c for c in split if len(c) >= cfg.leaf_cluster_min_points]
 
 
-# Step 5 main function: DBSCAN on leaf points -> one cluster per leaf (then optional angular split).
+# One leaf piece during the merge, with what the merge tests need.
+@dataclass
+class _LeafPiece:
+    points: np.ndarray  # (N, 3)
+    tree: cKDTree  # nearest-point search in this piece
+    lo: np.ndarray  # lower and upper corner of its bounding box, to skip pieces that are far apart cheaply
+    hi: np.ndarray
+    base: np.ndarray | None  # see _leaf_base; None = the piece does not touch the stem
+    stem_dist: float  # horizontal distance of its nearest point to the stem axis
+
+
+def _make_leaf_piece(points: np.ndarray, stem_xy: np.ndarray, attach: float) -> _LeafPiece:
+    return _LeafPiece(
+        points, cKDTree(points), points.min(axis=0), points.max(axis=0), _leaf_base(points, stem_xy, attach),
+        float(np.linalg.norm(points[:, :2] - stem_xy, axis=1).min()),
+    )
+
+
+# The closest points of two pieces: (distance, point of a, point of b), or (inf, None, None) if they are
+# more than max_dist apart.
+def _closest_points(
+    a: _LeafPiece, b: _LeafPiece, max_dist: float,
+) -> tuple[float, np.ndarray | None, np.ndarray | None]:
+    if np.linalg.norm(np.maximum(0.0, np.maximum(a.lo - b.hi, b.lo - a.hi))) > max_dist:
+        return np.inf, None, None  # even the bounding boxes are too far apart
+    small, big = (a, b) if len(a.points) <= len(b.points) else (b, a)
+    dist, idx = big.tree.query(small.points, k=1, distance_upper_bound=max_dist)  # inf where nothing is within max_dist
+    i = int(np.argmin(dist))
+    if not np.isfinite(dist[i]):
+        return np.inf, None, None
+    p_small, p_big = small.points[i], big.points[idx[i]]
+    return (float(dist[i]), p_small, p_big) if small is a else (float(dist[i]), p_big, p_small)
+
+
+# Direction of a piece next to the point `at`: the main axis (PCA) of its points within `radius` of `at`.
+# Returns (unit direction, centre of those points), or None if there are too few of them or they are not clearly
+# long and narrow (variance along / across the main axis < min_elongation), because then the direction means little.
+def _piece_direction_near(
+    piece: _LeafPiece, at: np.ndarray, radius: float, min_elongation: float,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    patch = piece.points[piece.tree.query_ball_point(at, radius)]
+    if len(patch) < 10:
+        return None
+    centre = patch.mean(axis=0)
+    _, s, vt = np.linalg.svd(patch - centre, full_matrices=False)
+    if s[0] ** 2 < min_elongation * s[1] ** 2:
+        return None
+    return vt[0], centre
+
+
+# Score for joining two pieces (smaller = better), or None if they must stay apart.
+# - Two pieces that both touch the stem, with bases at least leaf_split_min_base_sep apart, are two leaves: never joined.
+# - Direction rule: the gap between the pieces is at most leaf_merge_max_gap, their directions where they face each
+#   other differ by at most leaf_merge_max_angle_deg, and they lie end to end: the line between the centres of their
+#   facing ends is at most leaf_merge_max_offset sideways from their common direction (side by side it would be about
+#   a leaf width). Score = gap, angle and offset each divided by its limit, summed (0..3).
+#   If both directions are known but fail this test, the pieces stay apart (e.g. two leaves side by side).
+# - Far-from-stem rule, only if the direction of one of the two pieces is not known (e.g. a small, roundish piece):
+#   a piece whose nearest point is at least leaf_orphan_min_dist from the stem axis and that has fewer than
+#   leaf_orphan_max_frac x the points of the largest piece joins a piece that touches the stem within
+#   leaf_merge_max_gap. (A far piece as big as a whole leaf is more likely a leaf whose base is hidden; a piece just
+#   outside the stem may be the base of a leaf of its own.) Score = 3 + gap / limit, so every pair that passes the
+#   direction rule goes first, and among the rest the nearest leaf wins.
+def _merge_score(a: _LeafPiece, b: _LeafPiece, largest_piece_size: int, cfg: PipelineConfig) -> float | None:
+    if a.base is not None and b.base is not None and np.linalg.norm(a.base - b.base) >= cfg.leaf_split_min_base_sep:
+        return None
+    gap, pa, pb = _closest_points(a, b, cfg.leaf_merge_max_gap)
+    if not np.isfinite(gap):
+        return None
+    # Direction rule.
+    end_a = _piece_direction_near(a, pa, cfg.leaf_merge_end_length, cfg.leaf_merge_min_elongation)
+    end_b = _piece_direction_near(b, pb, cfg.leaf_merge_end_length, cfg.leaf_merge_min_elongation)
+    if end_a is not None and end_b is not None:
+        (dir_a, centre_a), (dir_b, centre_b) = end_a, end_b
+        if np.dot(dir_a, dir_b) < 0.0:
+            dir_b = -dir_b  # a PCA axis has no sign
+        angle = math.degrees(math.acos(min(1.0, float(np.dot(dir_a, dir_b)))))
+        common = (dir_a + dir_b) / np.linalg.norm(dir_a + dir_b)
+        between = centre_b - centre_a
+        offset = float(np.linalg.norm(between - np.dot(between, common) * common))
+        if angle <= cfg.leaf_merge_max_angle_deg and offset <= cfg.leaf_merge_max_offset:
+            return (gap / cfg.leaf_merge_max_gap + angle / cfg.leaf_merge_max_angle_deg
+                    + offset / cfg.leaf_merge_max_offset)
+        return None  # both directions are known and the pieces do not continue each other: e.g. side by side
+    # Far-from-stem rule (only when the direction of one of the pieces is not known).
+    for piece, other in ((a, b), (b, a)):
+        far = piece.base is None and piece.stem_dist >= cfg.leaf_orphan_min_dist
+        small = len(piece.points) < cfg.leaf_orphan_max_frac * largest_piece_size
+        if far and small and other.base is not None:
+            return 3.0 + gap / cfg.leaf_merge_max_gap
+    return None
+
+
+# Join the pieces of one leaf, the best-scoring pair (see _merge_score) first. After every merge the joined piece is
+# scored again against all others, so a chain of pieces can grow into one leaf. Two leaves that each touch the stem
+# are never joined, not even through a piece between them, because the joined piece keeps its base.
+def _merge_leaf_pieces(
+    clusters: list[np.ndarray], stem_xy: np.ndarray, stem_radius: float, cfg: PipelineConfig,
+) -> list[np.ndarray]:
+    if not cfg.merge_leaf_pieces or len(clusters) < 2:
+        return clusters
+    attach = cfg.leaf_stem_attach_factor * stem_radius
+    pieces = {i: _make_leaf_piece(c, stem_xy, attach) for i, c in enumerate(clusters)}
+    largest_piece_size = max(len(c) for c in clusters)  # before merging
+
+    scores: dict[tuple[int, int], float] = {}  # (id, id) -> score, for every pair that may be joined
+    ids = list(pieces)
+    for n, i in enumerate(ids):
+        for j in ids[n + 1:]:
+            s = _merge_score(pieces[i], pieces[j], largest_piece_size, cfg)
+            if s is not None:
+                scores[(i, j)] = s
+
+    next_id = len(clusters)
+    while scores:
+        i, j = min(scores, key=lambda key: (scores[key], key))  # best pair; a tie goes to the lower ids
+        merged = _make_leaf_piece(np.vstack([pieces[i].points, pieces[j].points]), stem_xy, attach)
+        del pieces[i], pieces[j]
+        scores = {key: s for key, s in scores.items() if i not in key and j not in key}
+        for k, piece in pieces.items():
+            s = _merge_score(piece, merged, largest_piece_size, cfg)
+            if s is not None:
+                scores[(k, next_id)] = s
+        pieces[next_id] = merged
+        next_id += 1
+    return [p.points for p in pieces.values()]
+
+
+# Step 5 main function: DBSCAN on leaf points -> one cluster per leaf. Then clusters that hold several touching
+# leaves are split by their direction around the stem, and pieces that belong to one leaf are merged.
 def detect_leaf_clusters(seg: SegmentationResult, cfg: PipelineConfig) -> LeafClusterResult:
     leaf = seg.leaf_points
     if len(leaf) < cfg.leaf_cluster_min_points:
@@ -1217,9 +1390,15 @@ def detect_leaf_clusters(seg: SegmentationResult, cfg: PipelineConfig) -> LeafCl
         if len(block) >= cfg.leaf_cluster_min_points:
             clusters.append(block)
     clusters.sort(key=len, reverse=True)
-    clusters = clusters[: cfg.leaf_max_clusters]
-    clusters = _split_nearby_leaf_clusters(clusters, seg.stem_xy, cfg)
-    return LeafClusterResult(clusters=clusters, labels=labels)
+    n_dbscan = len(clusters)
+    stem_radius = seg.stem_radius if seg.stem_radius > 0 else cfg.stem_radial_max
+    clusters = _split_nearby_leaf_clusters(clusters, seg.stem_xy, stem_radius, cfg)
+    n_split = len(clusters)
+    clusters = _merge_leaf_pieces(clusters, seg.stem_xy, stem_radius, cfg)
+    clusters.sort(key=len, reverse=True)  # largest first; only the leaf_max_clusters largest are kept
+    return LeafClusterResult(
+        clusters=clusters[: cfg.leaf_max_clusters], labels=labels, n_dbscan=n_dbscan, n_split=n_split,
+    )
 
 
 def cluster_colors(n: int) -> np.ndarray:
@@ -1270,7 +1449,52 @@ def find_leaf_junctions(
 # =============================================================================
 
 
+# Link the parts of a leaf graph that are not connected (e.g. pieces joined by the merge step across a gap):
+# the shortest edge between two parts is added first, then the next shortest between parts that are still apart
+# (Kruskal), as long as the edge is not longer than max_edge. Without this the midrib could not cross the gap.
+def _bridge_graph_gaps(graph: csr_matrix, points: np.ndarray, max_edge: float) -> csr_matrix:
+    n_parts, part = connected_components(graph, directed=False)
+    if n_parts < 2:
+        return graph
+    members = [np.flatnonzero(part == c) for c in range(n_parts)]
+    trees = [cKDTree(points[m]) for m in members]
+    lo = np.array([points[m].min(axis=0) for m in members])
+    hi = np.array([points[m].max(axis=0) for m in members])
+    links: list[tuple[float, int, int, int, int]] = []  # (length, part a, part b, point in a, point in b)
+    for a in range(n_parts):
+        for b in range(a + 1, n_parts):
+            if np.linalg.norm(np.maximum(0.0, np.maximum(lo[a] - hi[b], lo[b] - hi[a]))) > max_edge:
+                continue  # even the bounding boxes are too far apart
+            dist, idx = trees[b].query(points[members[a]], k=1, distance_upper_bound=max_edge)
+            i = int(np.argmin(dist))
+            if np.isfinite(dist[i]):
+                links.append((float(dist[i]), a, b, int(members[a][i]), int(members[b][idx[i]])))
+
+    root = list(range(n_parts))  # union-find: parts that are already linked share a root
+
+    def _find(x: int) -> int:
+        while root[x] != x:
+            x = root[x]
+        return x
+
+    rows: list[int] = []
+    cols: list[int] = []
+    data: list[float] = []
+    for length, a, b, i, j in sorted(links):
+        ra, rb = _find(a), _find(b)
+        if ra == rb:
+            continue
+        root[ra] = rb
+        rows += [i, j]
+        cols += [j, i]
+        data += [length, length]
+    if not rows:
+        return graph
+    return (graph + csr_matrix((data, (rows, cols)), shape=graph.shape)).tocsr()
+
+
 # Symmetric k-NN graph of one leaf as a sparse matrix (edges longer than max_edge removed).
+# Parts that the k-NN edges leave unconnected are linked by _bridge_graph_gaps.
 def _leaf_knn_graph(points: np.ndarray, k: int, max_edge: float) -> tuple[csr_matrix, np.ndarray]:
     k = min(k + 1, len(points))
     adj = kneighbors_graph(points, n_neighbors=k, mode="distance", include_self=False)
@@ -1278,7 +1502,8 @@ def _leaf_knn_graph(points: np.ndarray, k: int, max_edge: float) -> tuple[csr_ma
     cx = adj.tocoo()
     mask = cx.data <= max_edge
     rows, cols, data = cx.row[mask], cx.col[mask], cx.data[mask]
-    return csr_matrix((data, (rows, cols)), shape=adj.shape), points
+    graph = csr_matrix((data, (rows, cols)), shape=adj.shape)
+    return _bridge_graph_gaps(graph, points, max_edge), points
 
 
 # Midrib of one leaf: start at the point nearest the junction, take the point with the
@@ -2023,7 +2248,8 @@ def run_structure_from_xyz(
 
     print("[Structure 5] Leaf cluster detection")
     leaf_clusters = detect_leaf_clusters(seg, cfg)
-    print(f"    Clusters: {len(leaf_clusters.clusters)}")
+    print(f"    Clusters: {len(leaf_clusters.clusters)} (DBSCAN {leaf_clusters.n_dbscan} -> "
+          f"after split {leaf_clusters.n_split} -> after merge {len(leaf_clusters.clusters)})")
     if show_o3d_steps and leaf_clusters.clusters:
         visualize_leaf_clusters(leaf_clusters.clusters)
 
@@ -2997,7 +3223,10 @@ def _match_structure_leaves_to_classification(
     new_result = PipelineResult(
         preprocess=result.preprocess, segmentation=result.segmentation,
         plant_graph=result.plant_graph, stem_skeleton=result.stem_skeleton,
-        leaf_clusters=LeafClusterResult(clusters=new_clusters, labels=result.leaf_clusters.labels),
+        leaf_clusters=LeafClusterResult(
+            clusters=new_clusters, labels=result.leaf_clusters.labels,
+            n_dbscan=result.leaf_clusters.n_dbscan, n_split=result.leaf_clusters.n_split,
+        ),
         leaf_skeleton=new_leaf_sk, smoothed_stem=result.smoothed_stem,
         smoothed_leaf_paths=new_sm_leaves, skeleton_graph=result.skeleton_graph,
         measurements=new_measurements,
@@ -3532,9 +3761,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--leaf_graph_k", type=int, default=18)
     p.add_argument("--leaf_graph_max_edge", type=float, default=0.075)
     p.add_argument("--leaf_planarity_min", type=float, default=0.18)
-    p.add_argument("--leaf_split_min_cluster_size", type=int, default=3000)
-    p.add_argument("--leaf_split_min_angle_deg", type=float, default=40.0)
+    p.add_argument("--leaf_split_min_cluster_size", type=int, default=None)  # None = keep the config default (3000)
+    p.add_argument("--leaf_split_min_angle_deg", type=float, default=None)  # None = keep the config default (30)
     p.add_argument("--no_split_nearby_leaves", action="store_true")
+    p.add_argument("--no_merge_leaf_pieces", action="store_true")  # leave the pieces of one leaf apart (to compare)
     p.add_argument("--laplacian_iterations", type=int, default=35)
     p.add_argument("--feature_k", type=int, default=48)
     p.add_argument("--stem_score_threshold", type=float, default=None)  # None = keep the config default (0.58)
@@ -3575,17 +3805,18 @@ def main() -> None:
         dbscan_eps_nn_factor=args.dbscan_eps_nn_factor,
         leaf_graph_k=args.leaf_graph_k, leaf_graph_max_edge=args.leaf_graph_max_edge,
         leaf_planarity_min=args.leaf_planarity_min,
-        leaf_split_min_angle_deg=args.leaf_split_min_angle_deg,
-        leaf_split_min_cluster_size=args.leaf_split_min_cluster_size,
         split_nearby_leaves=not args.no_split_nearby_leaves,
+        merge_leaf_pieces=not args.no_merge_leaf_pieces,
         laplacian_iterations=args.laplacian_iterations,
         feature_k=args.feature_k,
         min_leaf_component_size=args.min_leaf_component_size,
         use_region_growing=not args.no_region_growing,
         use_adaptive_dbscan=not args.no_adaptive_dbscan,
     )
-    if args.stem_score_threshold is not None:
-        cfg_kwargs["stem_score_threshold"] = args.stem_score_threshold
+    # Options whose default here is None keep the value in PipelineConfig unless they are given.
+    for name in ("stem_score_threshold", "leaf_split_min_angle_deg", "leaf_split_min_cluster_size"):
+        if getattr(args, name) is not None:
+            cfg_kwargs[name] = getattr(args, name)
     cfg = PipelineConfig(**cfg_kwargs)
     if args.output_dir is not None:
         cfg.output_dir = args.output_dir
