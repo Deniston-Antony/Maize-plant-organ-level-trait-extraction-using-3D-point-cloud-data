@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Point clouds and results: too big for GitHub, kept only on this computer
+data/
+skeleton_output/
+iou_evaluation/
+*.bin
+*.las
+*.laz
+*.ply
+*.pcd
+*.npz
+*.pkl
