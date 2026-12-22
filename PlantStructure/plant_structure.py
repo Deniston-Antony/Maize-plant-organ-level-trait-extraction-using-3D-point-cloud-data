@@ -24,9 +24,12 @@ Part A -- Classification + IoU (labels are only used for scoring)
 -----------------------------------------------------------------
  1. Preprocess: statistical + radius outlier removal, voxel downsampling,
     normal estimation (the downsampled "work" cloud is used from here on).
- 2. Stem / leaf segmentation: per-point stem score from distance to the stem
-    axis, multi-scale PCA linearity, curvature and verticality; threshold,
-    region growing from confident stem seeds, then cleanup.
+ 2. Stem / leaf segmentation: the stem axis is the best continuous, nearly
+    upright path of cells through the plant (it may lean or bend, and it ends
+    where the stem ends; a thin lower stem is added below it). Per-point stem
+    score from distance to that axis and verticality (the linearity and
+    curvature cues are kept but weigh 0 by default); threshold, region
+    growing from confident stem seeds, then cleanup.
  5. Leaf clusters: DBSCAN on leaf points (eps / min_samples adapted to point
     spacing). A large cluster spanning a wide angle around the stem is split
     with KMeans on its angle, but only if every part has its own base at the
@@ -282,10 +285,10 @@ class PipelineConfig:
 # These knobs belong to step 2: stem vs leaf. After cleaning, the pipeline estimates where the stem axis is, describes each point with local PCA, then scores “how stem-like” it is.
     feature_k: int = 48  # Single-scale k for PCA features. Only used if feature_scales is empty.
     feature_scales: tuple[int, ...] = (20, 40, 80)  # Multi-scale PCA: features are computed with 20, 40 and 80 neighbours and averaged. Small k = fine detail, large k = robust to noise.
-    stem_radial_max: float = 0.0345 # 3.45cm Nominal max stem radius. Points farther than this are unlikely stem.
-    stem_radial_cap_factor: float = 1.5  # Adaptive stem radius may not exceed 1.5 x stem_radial_max (about 5.2 cm).
-    stem_radial_floor_factor: float = 0.85  # Adaptive stem radius may not drop below 0.85 x stem_radial_max (about 2.9 cm).
-    use_adaptive_stem_radius: bool = True # Estimate radius from this plant instead of always using 3.45 cm.
+    stem_radial_max: float = 0.020 # 2 cm nominal stem radius (was 3.45 cm; the labelled stems are 1-1.5 cm in radius, so leaf bases became stem). Points farther than this are unlikely stem.
+    stem_radial_cap_factor: float = 1.5  # Adaptive stem radius may not exceed 1.5 x stem_radial_max (3 cm).
+    stem_radial_floor_factor: float = 0.85  # Adaptive stem radius may not drop below 0.85 x stem_radial_max (1.7 cm).
+    use_adaptive_stem_radius: bool = True # Estimate radius from this plant instead of always using stem_radial_max.
     adaptive_stem_radius_sigma: float = 1.0  # Adaptive radius = median + 1.0 x std of the distances of the innermost 30% of lower-plant points.
     # PCA eigenvalues : https://mathformachines.com/posts/eigenvalues-and-singular-values/ 
     stem_verticality_min: float = 0.55 # Surface should be more vertical than horizontal. Filters flat leaf blades.
@@ -294,13 +297,25 @@ class PipelineConfig:
     leaf_planarity_min: float = 0.18 # Enough planar structure to call a point leaf-like.
     root_xy_cell: float = 0.01 # XY bin size. Count points per 1 cm × 1 cm cell.
     root_density_z_frac: float = 0.55 # Only use the bottom 55% of the height range.
+    # Stem axis. "path" (default): the best continuous, nearly upright chain of cells through the whole plant (see
+    # _path_stem_axis); the stem may lean or bend, and the path also gives the height range of the stem.
+    # "vertical": one vertical axis through the densest cell of the lower plant, as before (to compare).
+    stem_axis_method: str = "path"  # --stem_axis path|vertical
+    stem_path_cell: float = 0.01  # Path search: points are counted in 1 cm x 1 cm cells ...
+    stem_path_slice: float = 0.02  # ... per 2 cm of height; the path moves at most one cell sideways per slice.
+    stem_path_min_frac: float = 0.25  # A cell adds to a path only above 25% of the fullest cells (99th percentile); emptier cells cost, so the path ends where the stem ends.
+    stem_path_move_cost: float = 0.10  # Each sideways step costs 10% of that, so the path stays straight unless the stem leans.
+    stem_path_extend_frac: float = 0.10  # The path is then extended down from its lowest point, where cells above 10% of the fullest cells add: a thin lower stem has fewer points than the rest of the plant. 0 = no extension.
 
     # Stem score = weighted sum of four cues, each scaled to 0..1. Weights are divided by their sum, so they need not add up to 1.
-    stem_score_weight_radial: float = 0.40  # Weight of 'close to the stem axis' (most important cue).
-    stem_score_weight_linearity: float = 0.30  # Weight of 'neighbourhood is line-like' (stems are long thin cylinders).
-    stem_score_weight_curvature: float = 0.20  # Weight of 'low curvature' (smooth surface, not a junction).
-    stem_score_weight_verticality: float = 0.10  # Weight of 'normal is horizontal', i.e. the surface itself is vertical.
-    stem_score_threshold: float = 0.58  # Points with stem score >= 0.58 are the initial stem candidates.
+    # Next to the stem only verticality tells stem from leaf in the labelled data; linearity and curvature do not
+    # (was 0.40 / 0.30 / 0.20 / 0.10 with threshold 0.58). With 0.5 / 0.5 and threshold 0.5 a point is stem if its
+    # verticality score is at least its distance to the axis as a fraction of the stem radius.
+    stem_score_weight_radial: float = 0.50  # Weight of 'close to the stem axis'.
+    stem_score_weight_linearity: float = 0.0  # Weight of 'neighbourhood is line-like' (stems are long thin cylinders).
+    stem_score_weight_curvature: float = 0.0  # Weight of 'low curvature' (smooth surface, not a junction).
+    stem_score_weight_verticality: float = 0.50  # Weight of 'normal is horizontal' (measured against the axis direction), i.e. the surface runs along the stem.
+    stem_score_threshold: float = 0.50  # Points with stem score >= 0.5 are the initial stem candidates.
 
     # Region growing: start from very confident stem 'seeds' and expand into neighbours that look similar.
     use_region_growing: bool = True  # Turn region growing on/off (--no_region_growing).
@@ -346,13 +361,17 @@ class PipelineConfig:
 
     # Step 5, merge: join the pieces of one leaf (cut apart by gaps in the scan, or by the split above).
     merge_leaf_pieces: bool = True  # Turn the merge on/off (--no_merge_leaf_pieces).
-    leaf_merge_max_gap: float = 0.05  # Largest gap (5 cm) a merge may bridge. Keep it below leaf_graph_max_edge, so the midrib can cross it.
+    leaf_merge_max_gap: float = 0.07  # Largest gap (7 cm) a merge may bridge. Keep it below leaf_graph_max_edge, so the midrib can cross it.
     leaf_merge_max_angle_deg: float = 90.0  # The directions of the two pieces where they face each other may differ by at most this. 90 = no limit (a direction has no sign, so the angle is 0..90): a curved leaf can turn ~90 deg across a gap, so the offset below decides.
-    leaf_merge_max_offset: float = 0.035  # The pieces must lie end to end: at most 3.5 cm sideways from their common direction, not side by side (two leaves: mostly >= 4 cm).
+    leaf_merge_max_offset: float = 0.045  # The pieces must lie end to end: at most 4.5 cm sideways from their common direction, not side by side.
     leaf_merge_end_length: float = 0.15  # The direction of a piece is measured on its points within 15 cm of the other piece.
     leaf_merge_min_elongation: float = 2.0  # That direction is used only if those points are clearly long and narrow (variance along / across >= 2).
     leaf_orphan_min_dist: float = 0.10  # A piece is 'far from the stem' if its nearest point is >= 10 cm from the stem axis; only such pieces join the nearest leaf without a direction match.
     leaf_orphan_max_frac: float = 0.5  # A far piece joins the nearest leaf only if it has < 0.5 x the points of the largest piece; bigger ones stay separate.
+    leaf_small_piece_points: int = 100  # A cluster with fewer points than this that comes within leaf_small_piece_dist of the stem axis is a bit of stem or of a leaf base, not a leaf: its points join the nearest leaf (within leaf_merge_max_gap). 0 = off.
+    leaf_small_piece_dist: float = 0.05  # See leaf_small_piece_points.
+    leaf_small_piece_gap: float = 0.02  # Such a piece is absorbed only if its nearest point is at most this far (2 cm) from a leaf, i.e. it touches the leaf. 0 = leaf_merge_max_gap.
+    leaf_stem_zone: float = 0.035  # Radius (3.5 cm) that the split and merge use as 'stem radius' (bases, touching the stem). Leaf bases next to the stem reach further out than the stem itself. 0 = the stem radius of step 2.
 
     # Step 7: leaf midrib = geodesic path from the junction to the leaf tip.
     leaf_graph_k: int = 18  # k of the per-leaf k-NN graph used to find the midrib path.
@@ -415,8 +434,9 @@ class SegmentationResult:
     stem_xy: np.ndarray  # estimated (x, y) of the stem axis
     stem_score: np.ndarray | None = None  # weighted stem score (0..1)
     radial: np.ndarray | None = None  # horizontal distance of each point to the stem axis (m)
-    verticality_deg: np.ndarray | None = None  # angle between the normal and the vertical axis (deg)
+    verticality_deg: np.ndarray | None = None  # angle between the normal and the stem axis direction (deg)
     stem_radius: float = 0.0  # estimated stem radius (m); the leaf split and merge measure the distance to the stem in this unit
+    stem_axis: np.ndarray | None = None  # stem axis, (M, 3) points from bottom to top (see stem_axis_method)
 
 
 # Output of step 4: ordered stem centerline, bottom to top.
@@ -644,6 +664,113 @@ def _stem_xy_from_density(xyz: np.ndarray, cfg: PipelineConfig) -> np.ndarray:
     return low[mask, :2].mean(axis=0)
 
 
+# Stem axis as the best path through the plant, found by dynamic programming over all heights at once.
+# The points are counted per stem_path_cell cell and stem_path_slice slice, each weighted by 1 - |normal z|: a stem
+# has upright surfaces (horizontal normals), most leaf surfaces do not. Each cell is summed with its 8 neighbours,
+# so a stem wider than one cell counts as a whole. A path goes up one slice at a time and moves at most one cell
+# sideways per slice (stem_path_move_cost per move). It may start and end at any height: cells below
+# stem_path_min_frac of the fullest cells cost instead of adding, so the best path covers the stem and stops above
+# it. Greedy tracking slice by slice can be pulled onto a leaf base; the best path over the whole height rarely is.
+# Returns the axis as (M, 3) points from bottom to top, each at the weighted mean (x, y) of its points within 2 cm.
+def _path_stem_axis(xyz: np.ndarray, normals: np.ndarray, cfg: PipelineConfig) -> np.ndarray:
+    weight = 1.0 - np.abs(normals[:, 2])
+    cell, dz = cfg.stem_path_cell, cfg.stem_path_slice
+    lo = xyz.min(axis=0)
+    ij = np.floor((xyz[:, :2] - lo[:2]) / cell).astype(int)
+    k = np.floor((xyz[:, 2] - lo[2]) / dz).astype(int)
+    nz, nx, ny = k.max() + 1, ij[:, 0].max() + 1, ij[:, 1].max() + 1
+    raw = np.zeros((nz, nx, ny))
+    np.add.at(raw, (k, ij[:, 0], ij[:, 1]), weight)
+    score = np.zeros_like(raw)  # each cell plus its 8 neighbours
+    for di in (-1, 0, 1):
+        for dj in (-1, 0, 1):
+            score[:, max(0, di):nx + min(0, di), max(0, dj):ny + min(0, dj)] += \
+                raw[:, max(0, -di):nx + min(0, -di), max(0, -dj):ny + min(0, -dj)]
+    ref = float(np.percentile(score[score > 0], 99)) if np.any(score > 0) else 1.0
+    gain = score - cfg.stem_path_min_frac * ref
+    move_cost = cfg.stem_path_move_cost * ref
+    moves = [(di, dj) for di in (-1, 0, 1) for dj in (-1, 0, 1)]
+    best = np.empty_like(gain)  # best total of a path that ends in this cell
+    came = np.full(gain.shape, -1, dtype=np.int8)  # move that led here; -1 = the path starts here
+    best[0] = gain[0]
+    for z in range(1, nz):
+        cand = np.full((len(moves), nx, ny), -np.inf)
+        for m, (di, dj) in enumerate(moves):
+            cand[m, max(0, di):nx + min(0, di), max(0, dj):ny + min(0, dj)] = (
+                best[z - 1, max(0, -di):nx + min(0, -di), max(0, -dj):ny + min(0, -dj)] - (move_cost if di or dj else 0.0))
+        arg = np.argmax(cand, axis=0)
+        prev = np.take_along_axis(cand, arg[None], axis=0)[0]
+        extend = prev > 0.0  # continue a path from below only if that path has gained something
+        best[z] = gain[z] + np.where(extend, prev, 0.0)
+        came[z] = np.where(extend, arg, -1)
+    z, i, j = (int(v) for v in np.unravel_index(int(np.argmax(best)), best.shape))
+    path = [(z, i, j)]
+    while came[z, i, j] >= 0 and z > 0:
+        di, dj = moves[came[z, i, j]]
+        z, i, j = z - 1, i - di, j - dj
+        path.append((z, i, j))
+    path.reverse()  # bottom to top
+    if cfg.stem_path_extend_frac > 0 and path[0][0] > 0:
+        path = _extend_path_down(path, score - cfg.stem_path_extend_frac * ref, moves, move_cost) + path
+    axis = []
+    for z, i, j in path:
+        centre = lo + np.array([(i + 0.5) * cell, (j + 0.5) * cell, (z + 0.5) * dz])
+        near = (np.abs(xyz[:, 2] - centre[2]) <= dz / 2) & (np.linalg.norm(xyz[:, :2] - centre[:2], axis=1) <= 2 * cell)
+        if np.count_nonzero(near) >= 3 and weight[near].sum() > 0:
+            centre[:2] = np.average(xyz[near, :2], axis=0, weights=weight[near])
+        axis.append(centre)
+    axis = np.asarray(axis)
+    if len(axis) == 1:
+        axis = np.vstack([axis - [0.0, 0.0, dz / 2], axis + [0.0, 0.0, dz / 2]])
+    w = min(5, len(axis) if len(axis) % 2 else len(axis) - 1)
+    if w >= 3:
+        for d in (0, 1):
+            axis[:, d] = savgol_filter(axis[:, d], w, 1)
+    return axis
+
+
+# Extension of the path below its lowest cell (z_b, i_b, j_b): the best chain of cells that goes down from there,
+# one slice at a time and at most one cell sideways per slice, by the same rules as the path itself but with its own
+# gain (gain_low). It may stop at any slice; it is kept only if its total gain is positive.
+def _extend_path_down(path: list, gain_low: np.ndarray, moves: list, move_cost: float) -> list:
+    z_b, i_b, j_b = path[0]
+    nx, ny = gain_low.shape[1], gain_low.shape[2]
+    down = np.full((z_b + 1, nx, ny), -np.inf)  # best total of a chain from the path down to this cell
+    down[z_b, i_b, j_b] = 0.0
+    came = np.zeros((z_b, nx, ny), dtype=np.int8)
+    for z in range(z_b - 1, -1, -1):
+        cand = np.full((len(moves), nx, ny), -np.inf)
+        for m, (di, dj) in enumerate(moves):
+            cand[m, max(0, di):nx + min(0, di), max(0, dj):ny + min(0, dj)] = (
+                down[z + 1, max(0, -di):nx + min(0, -di), max(0, -dj):ny + min(0, -dj)] - (move_cost if di or dj else 0.0))
+        came[z] = np.argmax(cand, axis=0)
+        down[z] = gain_low[z] + np.take_along_axis(cand, came[z][None].astype(np.int64), axis=0)[0]
+    z, i, j = (int(v) for v in np.unravel_index(int(np.argmax(down[:z_b])), down[:z_b].shape))
+    if not down[z, i, j] > 0.0:
+        return []
+    ext = [(z, i, j)]
+    while z < z_b - 1:
+        di, dj = moves[came[z, i, j]]
+        z, i, j = z + 1, i - di, j - dj
+        ext.append((z, i, j))
+    return ext
+
+
+# Axis (x, y) and unit direction at the height of each point (linear between the axis points, constant beyond the ends).
+def _axis_at(axis: np.ndarray, z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    xy = np.column_stack([np.interp(z, axis[:, 2], axis[:, d]) for d in (0, 1)])
+    tangents = np.gradient(axis, axis=0) if len(axis) > 1 else np.array([[0.0, 0.0, 1.0]])
+    tangents /= np.maximum(np.linalg.norm(tangents, axis=1, keepdims=True), 1e-12)
+    direction = np.column_stack([np.interp(z, axis[:, 2], tangents[:, d]) for d in range(3)])
+    direction /= np.maximum(np.linalg.norm(direction, axis=1, keepdims=True), 1e-12)
+    return xy, direction
+
+
+# Horizontal offset (x, y) of each point from the stem axis at the point's own height.
+def _offset_from_axis(points: np.ndarray, axis: np.ndarray) -> np.ndarray:
+    return points[:, :2] - _axis_at(axis, points[:, 2])[0]
+
+
 # PCA shape features at several neighbourhood sizes, averaged over the scales.
 def _compute_multiscale_pca_features(
     xyz: np.ndarray,
@@ -738,10 +865,13 @@ def _compute_multiscale_pca_features(
     )
 
 
-# Angle (deg) between each surface normal and the vertical.
-# 90 deg = horizontal normal = vertical surface (typical for the stem).
-def _compute_verticality_deg(normals: np.ndarray) -> np.ndarray:
-    nz = np.clip(np.abs(normals @ STEM_DIRECTION), 0.0, 1.0)
+# Angle (deg) between each surface normal and the stem direction (local axis direction if given, else vertical).
+# 90 deg = normal perpendicular to the stem = surface parallel to the stem (typical for the stem).
+def _compute_verticality_deg(normals: np.ndarray, directions: np.ndarray | None = None) -> np.ndarray:
+    if directions is None:
+        nz = np.clip(np.abs(normals @ STEM_DIRECTION), 0.0, 1.0)
+    else:
+        nz = np.clip(np.abs(np.sum(normals * directions, axis=1)), 0.0, 1.0)
     return np.degrees(np.arccos(nz))
 
 
@@ -794,7 +924,7 @@ def _compute_stem_scores(
     w_v = cfg.stem_score_weight_verticality
     w_sum = w_r + w_l + w_c + w_v
     if w_sum < 1e-12:  # all weights are zero: fall back to the defaults
-        w_r, w_l, w_c, w_v = 0.4, 0.3, 0.2, 0.1
+        w_r, w_l, w_c, w_v = 0.5, 0.0, 0.0, 0.5
         w_sum = 1.0
 
     return (
@@ -920,12 +1050,22 @@ def segment_stem_and_leaf(
 ) -> SegmentationResult:
     xyz = prep.xyz_work
     normals = prep.normals
-    stem_xy = _stem_xy_from_density(prep.xyz_clean, cfg)  # stem axis position from the dense lower region
-    radial = np.linalg.norm(xyz[:, :2] - stem_xy, axis=1)  # horizontal distance of every point to the stem axis
+    if cfg.stem_axis_method == "path":
+        stem_axis = _path_stem_axis(xyz, normals, cfg)  # also gives the height range of the stem
+    else:  # one vertical axis through the densest cell of the lower plant
+        base = _stem_xy_from_density(prep.xyz_clean, cfg)
+        z0, z1 = float(xyz[:, 2].min()), float(xyz[:, 2].max())
+        stem_axis = np.array([[base[0], base[1], z0], [base[0], base[1], z1]])
+    stem_xy = stem_axis[0, :2]  # base of the axis
+    axis_xy, axis_dir = _axis_at(stem_axis, xyz[:, 2])
+    radial = np.linalg.norm(xyz[:, :2] - axis_xy, axis=1)  # distance of every point to the axis at its own height
+    if cfg.stem_axis_method == "path":  # above the top or below the start of the path there is no stem
+        beyond = (xyz[:, 2] > stem_axis[-1, 2] + cfg.stem_path_slice) | (xyz[:, 2] < stem_axis[0, 2] - cfg.stem_path_slice)
+        radial[beyond] = 10.0  # far from any stem (10 m)
 
     scales = cfg.feature_scales if cfg.feature_scales else (cfg.feature_k,)  # fall back to a single scale if feature_scales is empty
     pca, _ = _compute_multiscale_pca_features(xyz, scales)
-    verticality_deg = _compute_verticality_deg(normals)
+    verticality_deg = _compute_verticality_deg(normals, axis_dir)
     verticality = 1.0 - np.abs(normals[:, 2])  # 1 = vertical surface, 0 = horizontal
 
     # Initial stem = points with a high enough stem score.
@@ -966,7 +1106,7 @@ def segment_stem_and_leaf(
         linearity=pca.linearity, curvature=pca.curvature,
         scattering=pca.scattering, stem_xy=stem_xy,
         stem_score=stem_score_out, radial=radial,
-        verticality_deg=verticality_deg, stem_radius=stem_radius,
+        verticality_deg=verticality_deg, stem_radius=stem_radius, stem_axis=stem_axis,
     )
 
 
@@ -1169,11 +1309,11 @@ def _min_pairwise_angle_sep_deg(angles: np.ndarray) -> float:
     return float(np.degrees(gaps.min()))
 
 
-# Base of a leaf piece: the mean of its points within `attach` (horizontal distance) of the stem axis.
+# Base of a leaf piece: the mean of its points within `attach` (horizontal distance) of the stem axis at their height.
 # None if fewer than 10 of its points come that close: the piece does not touch the stem and has no base of its own.
 # (The 10 keep a few stray points from counting as a base.)
-def _leaf_base(points: np.ndarray, stem_xy: np.ndarray, attach: float) -> np.ndarray | None:
-    near = np.linalg.norm(points[:, :2] - stem_xy, axis=1) <= attach
+def _leaf_base(points: np.ndarray, stem_axis: np.ndarray, attach: float) -> np.ndarray | None:
+    near = np.linalg.norm(_offset_from_axis(points, stem_axis), axis=1) <= attach
     return points[near].mean(axis=0) if np.count_nonzero(near) >= 10 else None
 
 
@@ -1187,12 +1327,12 @@ def _leaf_base(points: np.ndarray, stem_xy: np.ndarray, attach: float) -> np.nda
 #   3. every part has its own base at the stem (_leaf_base) and the bases are at least leaf_split_min_base_sep apart.
 # One leaf cut in two has one base, two leaves stuck together have two. If no k passes, the cluster stays whole.
 def _split_cluster_by_stem_angle(
-    cluster: np.ndarray, stem_xy: np.ndarray, stem_radius: float, cfg: PipelineConfig,
+    cluster: np.ndarray, stem_axis: np.ndarray, stem_radius: float, cfg: PipelineConfig,
 ) -> list[np.ndarray]:
     min_pts = cfg.leaf_cluster_min_points
     if len(cluster) < max(cfg.leaf_split_min_cluster_size, min_pts * 2):
         return [cluster]
-    rel = cluster[:, :2] - stem_xy
+    rel = _offset_from_axis(cluster, stem_axis)
     outer = np.hypot(rel[:, 0], rel[:, 1]) >= cfg.leaf_split_min_radius_factor * stem_radius
     outer_idx, inner_idx = np.flatnonzero(outer), np.flatnonzero(~outer)
     if len(outer_idx) < min_pts * 2:
@@ -1219,7 +1359,7 @@ def _split_cluster_by_stem_angle(
         part_angles = np.arctan2(km.cluster_centers_[:, 1], km.cluster_centers_[:, 0])  # mean direction of each part
         if _min_pairwise_angle_sep_deg(part_angles) < cfg.leaf_split_min_angle_deg * 0.6:
             continue
-        bases = [_leaf_base(p, stem_xy, attach) for p in parts]
+        bases = [_leaf_base(p, stem_axis, attach) for p in parts]
         if any(b is None for b in bases):
             continue  # a part without a base of its own is a piece of a leaf, not a leaf
         base_sep = min(float(np.linalg.norm(a - b)) for i, a in enumerate(bases) for b in bases[i + 1:])
@@ -1233,15 +1373,15 @@ def _split_cluster_by_stem_angle(
 # The parts of a cluster that was split are split once more: KMeans on the whole block may cut off one leaf and leave
 # two others stuck together in the other part.
 def _split_nearby_leaf_clusters(
-    clusters: list[np.ndarray], stem_xy: np.ndarray, stem_radius: float, cfg: PipelineConfig,
+    clusters: list[np.ndarray], stem_axis: np.ndarray, stem_radius: float, cfg: PipelineConfig,
 ) -> list[np.ndarray]:
     if not cfg.split_nearby_leaves:
         return clusters
     split: list[np.ndarray] = []
     for block in clusters:
-        parts = _split_cluster_by_stem_angle(block, stem_xy, stem_radius, cfg)
+        parts = _split_cluster_by_stem_angle(block, stem_axis, stem_radius, cfg)
         if len(parts) > 1:
-            parts = [p for part in parts for p in _split_cluster_by_stem_angle(part, stem_xy, stem_radius, cfg)]
+            parts = [p for part in parts for p in _split_cluster_by_stem_angle(part, stem_axis, stem_radius, cfg)]
         split.extend(parts)
     return [c for c in split if len(c) >= cfg.leaf_cluster_min_points]
 
@@ -1257,10 +1397,10 @@ class _LeafPiece:
     stem_dist: float  # horizontal distance of its nearest point to the stem axis
 
 
-def _make_leaf_piece(points: np.ndarray, stem_xy: np.ndarray, attach: float) -> _LeafPiece:
+def _make_leaf_piece(points: np.ndarray, stem_axis: np.ndarray, attach: float) -> _LeafPiece:
     return _LeafPiece(
-        points, cKDTree(points), points.min(axis=0), points.max(axis=0), _leaf_base(points, stem_xy, attach),
-        float(np.linalg.norm(points[:, :2] - stem_xy, axis=1).min()),
+        points, cKDTree(points), points.min(axis=0), points.max(axis=0), _leaf_base(points, stem_axis, attach),
+        float(np.linalg.norm(_offset_from_axis(points, stem_axis), axis=1).min()),
     )
 
 
@@ -1343,12 +1483,12 @@ def _merge_score(a: _LeafPiece, b: _LeafPiece, largest_piece_size: int, cfg: Pip
 # scored again against all others, so a chain of pieces can grow into one leaf. Two leaves that each touch the stem
 # are never joined, not even through a piece between them, because the joined piece keeps its base.
 def _merge_leaf_pieces(
-    clusters: list[np.ndarray], stem_xy: np.ndarray, stem_radius: float, cfg: PipelineConfig,
+    clusters: list[np.ndarray], stem_axis: np.ndarray, stem_radius: float, cfg: PipelineConfig,
 ) -> list[np.ndarray]:
     if not cfg.merge_leaf_pieces or len(clusters) < 2:
         return clusters
     attach = cfg.leaf_stem_attach_factor * stem_radius
-    pieces = {i: _make_leaf_piece(c, stem_xy, attach) for i, c in enumerate(clusters)}
+    pieces = {i: _make_leaf_piece(c, stem_axis, attach) for i, c in enumerate(clusters)}
     largest_piece_size = max(len(c) for c in clusters)  # before merging
 
     scores: dict[tuple[int, int], float] = {}  # (id, id) -> score, for every pair that may be joined
@@ -1362,7 +1502,7 @@ def _merge_leaf_pieces(
     next_id = len(clusters)
     while scores:
         i, j = min(scores, key=lambda key: (scores[key], key))  # best pair; a tie goes to the lower ids
-        merged = _make_leaf_piece(np.vstack([pieces[i].points, pieces[j].points]), stem_xy, attach)
+        merged = _make_leaf_piece(np.vstack([pieces[i].points, pieces[j].points]), stem_axis, attach)
         del pieces[i], pieces[j]
         scores = {key: s for key, s in scores.items() if i not in key and j not in key}
         for k, piece in pieces.items():
@@ -1372,6 +1512,33 @@ def _merge_leaf_pieces(
         pieces[next_id] = merged
         next_id += 1
     return [p.points for p in pieces.values()]
+
+
+# Small clusters next to the stem (fewer than leaf_small_piece_points points, nearest point within
+# leaf_small_piece_dist of the axis) that touch a bigger cluster (within leaf_small_piece_gap) are bits of the stem or
+# of a leaf base, not leaves: each of their points joins the cluster with the nearest point, if that is within
+# leaf_merge_max_gap (points farther away are left out). A small piece that touches no bigger cluster stays a leaf.
+def _absorb_small_stem_pieces(
+    clusters: list[np.ndarray], stem_axis: np.ndarray, cfg: PipelineConfig,
+) -> list[np.ndarray]:
+    if cfg.leaf_small_piece_points <= 0 or len(clusters) < 2:
+        return clusters
+    small = [len(c) < cfg.leaf_small_piece_points
+             and float(np.linalg.norm(_offset_from_axis(c, stem_axis), axis=1).min()) <= cfg.leaf_small_piece_dist
+             for c in clusters]
+    if all(small) or not any(small):
+        return clusters
+    touch = cfg.leaf_small_piece_gap if cfg.leaf_small_piece_gap > 0 else cfg.leaf_merge_max_gap
+    big_tree = cKDTree(np.vstack([c for c, sm in zip(clusters, small) if not sm]))
+    absorb = [sm and float(big_tree.query(c, k=1)[0].min()) <= touch for c, sm in zip(clusters, small)]
+    if not any(absorb):
+        return clusters
+    keep = [c for c, ab in zip(clusters, absorb) if not ab]
+    loose = np.vstack([c for c, ab in zip(clusters, absorb) if ab])
+    owner = np.concatenate([np.full(len(c), i) for i, c in enumerate(keep)])
+    dist, idx = cKDTree(np.vstack(keep)).query(loose, k=1)
+    take = dist <= cfg.leaf_merge_max_gap
+    return [np.vstack([c, loose[take][owner[idx[take]] == i]]) for i, c in enumerate(keep)]
 
 
 # Step 5 main function: DBSCAN on leaf points -> one cluster per leaf. Then clusters that hold several touching
@@ -1392,9 +1559,15 @@ def detect_leaf_clusters(seg: SegmentationResult, cfg: PipelineConfig) -> LeafCl
     clusters.sort(key=len, reverse=True)
     n_dbscan = len(clusters)
     stem_radius = seg.stem_radius if seg.stem_radius > 0 else cfg.stem_radial_max
-    clusters = _split_nearby_leaf_clusters(clusters, seg.stem_xy, stem_radius, cfg)
+    if cfg.leaf_stem_zone > 0:  # leaf bases reach further out than the thin stem itself
+        stem_radius = cfg.leaf_stem_zone
+    stem_axis = seg.stem_axis
+    if stem_axis is None:  # vertical axis through stem_xy
+        stem_axis = np.array([[seg.stem_xy[0], seg.stem_xy[1], 0.0], [seg.stem_xy[0], seg.stem_xy[1], 1.0]])
+    clusters = _split_nearby_leaf_clusters(clusters, stem_axis, stem_radius, cfg)
     n_split = len(clusters)
-    clusters = _merge_leaf_pieces(clusters, seg.stem_xy, stem_radius, cfg)
+    clusters = _merge_leaf_pieces(clusters, stem_axis, stem_radius, cfg)
+    clusters = _absorb_small_stem_pieces(clusters, stem_axis, cfg)
     clusters.sort(key=len, reverse=True)  # largest first; only the leaf_max_clusters largest are kept
     return LeafClusterResult(
         clusters=clusters[: cfg.leaf_max_clusters], labels=labels, n_dbscan=n_dbscan, n_split=n_split,
@@ -3765,9 +3938,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--leaf_split_min_angle_deg", type=float, default=None)  # None = keep the config default (30)
     p.add_argument("--no_split_nearby_leaves", action="store_true")
     p.add_argument("--no_merge_leaf_pieces", action="store_true")  # leave the pieces of one leaf apart (to compare)
+    p.add_argument("--stem_axis", choices=("path", "vertical"), default=None)  # None = config default (path); vertical = as before
     p.add_argument("--laplacian_iterations", type=int, default=35)
     p.add_argument("--feature_k", type=int, default=48)
-    p.add_argument("--stem_score_threshold", type=float, default=None)  # None = keep the config default (0.58)
+    p.add_argument("--stem_score_threshold", type=float, default=None)  # None = keep the config default (0.5)
     p.add_argument("--min_leaf_component_size", type=int, default=50)
     p.add_argument("--no_region_growing", action="store_true")
     p.add_argument("--no_adaptive_dbscan", action="store_true")
@@ -3817,6 +3991,8 @@ def main() -> None:
     for name in ("stem_score_threshold", "leaf_split_min_angle_deg", "leaf_split_min_cluster_size"):
         if getattr(args, name) is not None:
             cfg_kwargs[name] = getattr(args, name)
+    if args.stem_axis is not None:
+        cfg_kwargs["stem_axis_method"] = args.stem_axis
     cfg = PipelineConfig(**cfg_kwargs)
     if args.output_dir is not None:
         cfg.output_dir = args.output_dir
