@@ -1,0 +1,9 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>engine test</title></head>
+<body><pre id="out">running</pre>
+<script>
+window.addEventListener("error", (e) => fetch("/log", { method: "POST", body: JSON.stringify({ error: String(e.message), at: e.filename + ":" + e.lineno }) }));
+window.addEventListener("unhandledrejection", (e) => fetch("/log", { method: "POST", body: JSON.stringify({ error: String(e.reason && e.reason.stack || e.reason) }) }));
+</script>
+<script type="module" src="test.js"></script>
+</body></html>
