@@ -1,0 +1,41 @@
+[
+ {
+  "name": "P06-main",
+  "plant_id": 6,
+  "shoot_id": 0,
+  "points": 743711,
+  "work": 27115,
+  "gt_leaves": 8,
+  "has_stem": true,
+  "mean_iou": 0.71838749529323,
+  "stem_iou": 0.741370415533252,
+  "leaf_iou": 0.9675846937680846,
+  "bytes": 2792464
+ },
+ {
+  "name": "P06-t2",
+  "plant_id": 6,
+  "shoot_id": 2,
+  "points": 118276,
+  "work": 5503,
+  "gt_leaves": 6,
+  "has_stem": true,
+  "mean_iou": 0.9068423588248233,
+  "stem_iou": 0.46860891876969046,
+  "leaf_iou": 0.84245243047531,
+  "bytes": 1047288
+ },
+ {
+  "name": "P04-main",
+  "plant_id": 4,
+  "shoot_id": 0,
+  "points": 899127,
+  "work": 27056,
+  "gt_leaves": 9,
+  "has_stem": true,
+  "mean_iou": 0.7217333856334746,
+  "stem_iou": 0.050086107921928816,
+  "leaf_iou": 0.8141569762871153,
+  "bytes": 2793832
+ }
+]
